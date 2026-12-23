@@ -5,19 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   body { margin:0; padding:12px; background:#111; color:#fff; font-family:sans-serif; text-align:center; }
-  button, label.btn { display:inline-block; margin:4px; padding:12px 16px; border:0; border-radius:10px; background:#2d6cdf; color:#fff; font-size:15px; }
+  button, label.btn, select { display:inline-block; margin:4px; padding:12px 14px; border:0; border-radius:10px; background:#2d6cdf; color:#fff; font-size:15px; }
   #wrap { position:relative; display:inline-block; margin-top:8px; }
-  #photo { display:block; max-width:100%; max-height:65vh; }
-  #mask { position:absolute; left:0; top:0; width:100%; height:100%; opacity:0.5; touch-action:none; }
+  #photo { display:block; max-width:100%; max-height:55vh; }
+  #mask { position:absolute; left:0; top:0; width:100%; height:100%; opacity:0.4; touch-action:none; }
   input[type=range] { width:80%; }
 </style>
 </head>
 <body>
   <label class="btn">Pick Photo<input type="file" id="file" accept="image/*" hidden></label>
+  <select id="color">
+    <option value="255">White mark</option>
+    <option value="0">Black mark</option>
+  </select>
   <button id="remove">Remove</button>
+  <button id="fill">Fix Leftovers</button>
   <button id="undo">Undo</button>
   <button id="save">Save</button>
   <div>Brush size<br><input type="range" id="size" min="1" max="10" value="3"></div>
+  <div>Watermark strength<br><input type="range" id="strength" min="5" max="90" value="40"></div>
   <div id="status">Pick a photo, then paint over the watermark</div>
   <div id="wrap"><canvas id="photo" width="0" height="0"></canvas><canvas id="mask" width="0" height="0"></canvas></div>
 
@@ -26,7 +32,7 @@ const $ = id => document.getElementById(id);
 const photo = $('photo'), mask = $('mask');
 const pc = photo.getContext('2d', { willReadFrequently: true });
 const mc = mask.getContext('2d', { willReadFrequently: true });
-let history = [], drawing = false, last = null;
+let history = [], drawing = false, last = null, job = null;
 
 $('file').onchange = e => {
   const f = e.target.files[0];
@@ -38,7 +44,8 @@ $('file').onchange = e => {
     photo.height = mask.height = Math.round(img.height * s);
     pc.drawImage(img, 0, 0, photo.width, photo.height);
     history = [];
-    $('status').textContent = 'Paint over the watermark, then tap Remove';
+    job = null;
+    $('status').textContent = 'Paint over the whole watermark, then tap Remove';
   };
   img.src = URL.createObjectURL(f);
   e.target.value = '';
@@ -58,28 +65,24 @@ function stroke(a, b) {
   mc.lineTo(b.x + 0.1, b.y + 0.1);
   mc.stroke();
 }
-mask.onpointerdown = e => { drawing = true; last = pos(e); stroke(last, last); };
+mask.onpointerdown = e => { drawing = true; job = null; last = pos(e); stroke(last, last); };
 mask.onpointermove = e => { if (!drawing) return; const p = pos(e); stroke(last, p); last = p; };
 mask.onpointerup = mask.onpointercancel = () => drawing = false;
 
-$('remove').onclick = () => {
-  if (!photo.width) return;
-  $('status').textContent = 'Working...';
-  setTimeout(removeMark, 50);
-};
+function painted() {
+  const m = mc.getImageData(0, 0, mask.width, mask.height).data;
+  const ids = [];
+  for (let i = 0; i < mask.width * mask.height; i++) if (m[i * 4 + 3] > 20) ids.push(i);
+  return ids;
+}
 
-function removeMark() {
+// Guesses the colours behind the painted spot from the pixels around it
+function guessBehind(src, ids) {
   const w = photo.width, h = photo.height;
-  const data = pc.getImageData(0, 0, w, h);
-  const px = data.data, m = mc.getImageData(0, 0, w, h).data;
+  const px = new Uint8ClampedArray(src);
   const hole = new Uint8Array(w * h);
-  let todo = [];
-  for (let i = 0; i < w * h; i++) if (m[i * 4 + 3] > 20) { hole[i] = 1; todo.push(i); }
-  if (!todo.length) { $('status').textContent = 'Paint over the watermark first'; return; }
-  history.push(new ImageData(new Uint8ClampedArray(px), w, h));
-  if (history.length > 3) history.shift();
-  const all = todo.slice();
-
+  for (const i of ids) hole[i] = 1;
+  let todo = ids.slice();
   while (todo.length) {
     const done = [], rest = [];
     for (const i of todo) {
@@ -103,25 +106,83 @@ function removeMark() {
     for (const i of done) hole[i] = 0;
     todo = rest;
   }
-
-  for (let n = 0; n < 30; n++) {
-    for (const i of all) {
-      const x = i % w, y = (i / w) | 0;
-      if (x === 0 || y === 0 || x === w-1 || y === h-1) continue;
-      for (let c = 0; c < 3; c++) {
-        const p = i * 4 + c;
-        px[p] = (px[p-4] + px[p+4] + px[p-w*4] + px[p+w*4]) / 4;
-      }
-    }
-  }
-
-  pc.putImageData(data, 0, 0);
-  mc.clearRect(0, 0, w, h);
-  $('status').textContent = 'Done! Tap Save, or paint again';
+  return px;
 }
+
+function keep(data) {
+  history.push(new ImageData(new Uint8ClampedArray(data.data), data.width, data.height));
+  if (history.length > 3) history.shift();
+}
+
+function prepare() {
+  const ids = painted();
+  if (!ids.length) return null;
+  const base = pc.getImageData(0, 0, photo.width, photo.height);
+  const behind = guessBehind(base.data, ids);
+  const C = Number($('color').value);
+  const lum = (d, k) => 0.299 * d[k] + 0.587 * d[k+1] + 0.114 * d[k+2];
+  const est = ids.map(i => {
+    const bg = lum(behind, i * 4);
+    if (Math.abs(C - bg) < 20) return 0;
+    return Math.max(0, Math.min(0.95, (lum(base.data, i * 4) - bg) / (C - bg)));
+  });
+  const strong = est.filter(v => v > 0.08).sort((a, b) => a - b);
+  if (strong.length) $('strength').value = Math.round(strong[Math.floor(strong.length * 0.7)] * 100);
+  keep(base);
+  return { base, ids, est, C };
+}
+
+// Reverse alpha: original = (seen - alpha * colour) / (1 - alpha)
+function reverseAlpha() {
+  const a = $('strength').value / 100;
+  const out = new ImageData(new Uint8ClampedArray(job.base.data), photo.width, photo.height);
+  job.ids.forEach((i, n) => {
+    const shape = Math.max(0, Math.min(1, (job.est[n] / a - 0.25) / 0.5));
+    const alpha = a * shape;
+    for (let c = 0; c < 3; c++) {
+      const k = i * 4 + c;
+      out.data[k] = (job.base.data[k] - alpha * job.C) / (1 - alpha);
+    }
+  });
+  pc.putImageData(out, 0, 0);
+}
+
+$('remove').onclick = () => {
+  if (!photo.width) return;
+  $('status').textContent = 'Working...';
+  setTimeout(() => {
+    job = prepare();
+    if (!job) { $('status').textContent = 'Paint over the watermark first'; return; }
+    reverseAlpha();
+    mc.clearRect(0, 0, mask.width, mask.height);
+    $('status').textContent = 'Now slide the strength until the mark disappears';
+  }, 50);
+};
+
+$('strength').oninput = () => { if (job) reverseAlpha(); };
+$('color').onchange = () => {
+  if (!job) return;
+  job = null;
+  pc.putImageData(history.pop(), 0, 0);
+  $('status').textContent = 'Paint over the watermark again, then tap Remove';
+};
+
+$('fill').onclick = () => {
+  if (!photo.width) return;
+  const ids = painted();
+  if (!ids.length) { $('status').textContent = 'Paint over the leftover bits first'; return; }
+  const data = pc.getImageData(0, 0, photo.width, photo.height);
+  keep(data);
+  data.data.set(guessBehind(data.data, ids));
+  pc.putImageData(data, 0, 0);
+  mc.clearRect(0, 0, mask.width, mask.height);
+  job = null;
+  $('status').textContent = 'Done! Tap Save';
+};
 
 $('undo').onclick = () => {
   mc.clearRect(0, 0, mask.width, mask.height);
+  job = null;
   if (history.length) pc.putImageData(history.pop(), 0, 0);
 };
 
