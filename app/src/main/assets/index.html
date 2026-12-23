@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin:0; padding:12px; background:#111; color:#fff; font-family:sans-serif; text-align:center; }
+  button, label.btn { display:inline-block; margin:4px; padding:12px 16px; border:0; border-radius:10px; background:#2d6cdf; color:#fff; font-size:15px; }
+  #wrap { position:relative; display:inline-block; margin-top:8px; }
+  #photo { display:block; max-width:100%; max-height:65vh; }
+  #mask { position:absolute; left:0; top:0; width:100%; height:100%; opacity:0.5; touch-action:none; }
+  input[type=range] { width:80%; }
+</style>
+</head>
+<body>
+  <label class="btn">Pick Photo<input type="file" id="file" accept="image/*" hidden></label>
+  <button id="remove">Remove</button>
+  <button id="undo">Undo</button>
+  <button id="save">Save</button>
+  <div>Brush size<br><input type="range" id="size" min="1" max="10" value="3"></div>
+  <div id="status">Pick a photo, then paint over the watermark</div>
+  <div id="wrap"><canvas id="photo" width="0" height="0"></canvas><canvas id="mask" width="0" height="0"></canvas></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const photo = $('photo'), mask = $('mask');
+const pc = photo.getContext('2d', { willReadFrequently: true });
+const mc = mask.getContext('2d', { willReadFrequently: true });
+let history = [], drawing = false, last = null;
+
+$('file').onchange = e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => {
+    const s = Math.min(1, 3000 / Math.max(img.width, img.height));
+    photo.width = mask.width = Math.round(img.width * s);
+    photo.height = mask.height = Math.round(img.height * s);
+    pc.drawImage(img, 0, 0, photo.width, photo.height);
+    history = [];
+    $('status').textContent = 'Paint over the watermark, then tap Remove';
+  };
+  img.src = URL.createObjectURL(f);
+  e.target.value = '';
+};
+
+function pos(e) {
+  const r = mask.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * mask.width / r.width,
+           y: (e.clientY - r.top) * mask.height / r.height };
+}
+function stroke(a, b) {
+  mc.strokeStyle = '#ff0000';
+  mc.lineCap = 'round';
+  mc.lineWidth = Math.max(mask.width, mask.height) * $('size').value / 200;
+  mc.beginPath();
+  mc.moveTo(a.x, a.y);
+  mc.lineTo(b.x + 0.1, b.y + 0.1);
+  mc.stroke();
+}
+mask.onpointerdown = e => { drawing = true; last = pos(e); stroke(last, last); };
+mask.onpointermove = e => { if (!drawing) return; const p = pos(e); stroke(last, p); last = p; };
+mask.onpointerup = mask.onpointercancel = () => drawing = false;
+
+$('remove').onclick = () => {
+  if (!photo.width) return;
+  $('status').textContent = 'Working...';
+  setTimeout(removeMark, 50);
+};
+
+function removeMark() {
+  const w = photo.width, h = photo.height;
+  const data = pc.getImageData(0, 0, w, h);
+  const px = data.data, m = mc.getImageData(0, 0, w, h).data;
+  const hole = new Uint8Array(w * h);
+  let todo = [];
+  for (let i = 0; i < w * h; i++) if (m[i * 4 + 3] > 20) { hole[i] = 1; todo.push(i); }
+  if (!todo.length) { $('status').textContent = 'Paint over the watermark first'; return; }
+  history.push(new ImageData(new Uint8ClampedArray(px), w, h));
+  if (history.length > 3) history.shift();
+  const all = todo.slice();
+
+  while (todo.length) {
+    const done = [], rest = [];
+    for (const i of todo) {
+      const x = i % w, y = (i / w) | 0;
+      const edge = (x > 0 && !hole[i-1]) || (x < w-1 && !hole[i+1]) ||
+                   (y > 0 && !hole[i-w]) || (y < h-1 && !hole[i+w]);
+      if (!edge) { rest.push(i); continue; }
+      let r = 0, g = 0, b = 0, t = 0;
+      for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const j = ny * w + nx;
+        if (hole[j]) continue;
+        const k = 1 / (dx*dx + dy*dy);
+        r += px[j*4] * k; g += px[j*4+1] * k; b += px[j*4+2] * k; t += k;
+      }
+      px[i*4] = r / t; px[i*4+1] = g / t; px[i*4+2] = b / t;
+      done.push(i);
+    }
+    if (!done.length) break;
+    for (const i of done) hole[i] = 0;
+    todo = rest;
+  }
+
+  for (let n = 0; n < 30; n++) {
+    for (const i of all) {
+      const x = i % w, y = (i / w) | 0;
+      if (x === 0 || y === 0 || x === w-1 || y === h-1) continue;
+      for (let c = 0; c < 3; c++) {
+        const p = i * 4 + c;
+        px[p] = (px[p-4] + px[p+4] + px[p-w*4] + px[p+w*4]) / 4;
+      }
+    }
+  }
+
+  pc.putImageData(data, 0, 0);
+  mc.clearRect(0, 0, w, h);
+  $('status').textContent = 'Done! Tap Save, or paint again';
+}
+
+$('undo').onclick = () => {
+  mc.clearRect(0, 0, mask.width, mask.height);
+  if (history.length) pc.putImageData(history.pop(), 0, 0);
+};
+
+$('save').onclick = () => {
+  if (!photo.width) return;
+  Android.save(photo.toDataURL('image/jpeg', 0.95).split(',')[1]);
+};
+</script>
+</body>
+</html>
